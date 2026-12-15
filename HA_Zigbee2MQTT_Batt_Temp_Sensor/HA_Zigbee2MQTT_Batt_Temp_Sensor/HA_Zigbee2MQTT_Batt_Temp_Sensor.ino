@@ -77,6 +77,10 @@
 //#                    per-attribute confirmation, backoff instead of reboot loop
 //#       2026-09-10   SHT31 medium-repeatability single shot (7 ms instead of 15 ms),
 //#                    soft reset only after power-up/reset
+//#       2026-11-08   External antenna option (XIAO ESP32-C6 RF switch, GPIO14);
+//#                    forced rejoin now erases Zigbee NVS via Zigbee.begin()
+//#       2026-11-10   Updated link connection to resolve rejoin issues.
+//#
 //#
 //#############################################################################################
 
@@ -97,7 +101,7 @@
 //*********************************************************************
 
 #define TEMP_SENSOR_ENDPOINT_NUMBER 10
-
+#define FIRST_BOOT_AWAKE_MS 60000  // stay awake 60 s after reset so the interview can finish
 #define TIME_TO_SLEEP_SEC 300  // Sleep duration in sec
 #define uS_TO_SEC_FACTOR 1000000ULL
 
@@ -107,7 +111,7 @@
 // Force a report at least every N wakes, even with no change (3 x 10 min = 30 min).
 // Keep this well under the parent's end-device timeout (library default: 64 min),
 // otherwise the parent drops the device from its child table.
-#define HEARTBEAT_WAKES 6
+#define HEARTBEAT_WAKES 4
 // POWER: battery changes slowly -- measure/report roughly hourly (6 x 10 min).
 #define BATTERY_REPORT_WAKES 12
 
@@ -118,19 +122,32 @@
 
 #define ZIGBEE_BEGIN_TIMEOUT_MS 10000
 #define ZIGBEE_JOIN_TIMEOUT_MS 10000
-// POWER: confirmations normally arrive within ~150 ms. Don't wait 1 s x 3 tries.
-#define REPORT_TIMEOUT_MS 500
+// POWER: confirmations normally arrive within ~150 ms. Don't wait REPORT_TIMEOUT_MS s x 3 tries.
+#define REPORT_TIMEOUT_MS 2000
 #define REPORT_RETRIES 1  // one resend of anything unconfirmed
 
 // POWER: on network failure, double the sleep time each attempt, up to this cap.
-#define MAX_BACKOFF_SEC 3600
+//#define MAX_BACKOFF_SEC 3600
+#define MAX_BACKOFF_SEC TIME_TO_SLEEP_SEC
 
 // Ground Pin D3 and reboot to stop before joining (for re-flashing).
 // Holding it LOW also factory-resets the Zigbee stack, forcing a full rejoin.
 #define MONITOR_PIN D3  // GPIO21
 
-//#define LOG_LEVEL LOG_LEVEL_VERBOSE
-#define LOG_LEVEL LOG_LEVEL_SILENT
+// ANTENNA: the XIAO ESP32-C6 has an RF switch that selects the built-in ceramic
+// antenna (default) or the U.FL connector. The board's startup code enables the
+// switch (GPIO3 LOW) and selects the built-in antenna (GPIO14 LOW).
+// 1 = use the external antenna on the U.FL connector, 0 = built-in antenna.
+// Only enable this with an antenna attached -- with nothing on the connector,
+// range drops to almost nothing.
+#define USE_EXTERNAL_ANTENNA 0
+
+#if USE_EXTERNAL_ANTENNA && !defined(ARDUINO_XIAO_ESP32C6)
+#error "External antenna switching needs Tools -> Board: XIAO_ESP32C6"
+#endif
+
+#define LOG_LEVEL LOG_LEVEL_VERBOSE
+//#define LOG_LEVEL LOG_LEVEL_SILENT
 
 #define SHT31_ADDRESS 0x44
 SHT31 sht(SHT31_ADDRESS);
@@ -415,10 +432,20 @@ void setup() {
   //-------------------------------------------------------------------
   // Zigbee setup
   //-------------------------------------------------------------------
+  // NOTE: Zigbee.factoryReset() must not be called here -- the Zigbee stack isn't
+  // running yet and it can crash the board. A forced rejoin now erases the saved
+  // network through Zigbee.begin(&zigbeeConfig, forceRejoin) below instead.
   //if (forceRejoin) {
-  //  // Erase Zigbee NVS so begin() does a full network scan + join.
   //  Zigbee.factoryReset(false);
   //}
+
+#if USE_EXTERNAL_ANTENNA
+  // Select the U.FL connector before the radio starts. This runs on every
+  // radio wake because the board's startup code resets it to the built-in antenna.
+  pinMode(WIFI_ANT_CONFIG, OUTPUT);     // GPIO14
+  digitalWrite(WIFI_ANT_CONFIG, HIGH);  // HIGH = external, LOW = built-in
+  Log.info("Antenna: external (U.FL)" CR);
+#endif
 
   zbTempSensor.setManufacturerAndModel("odelay.io", "XIAO ESP32-C6 + SHT31");
   zbTempSensor.setMinMaxValue(-40, 80);
@@ -450,7 +477,9 @@ void setup() {
   // library it only takes effect on a coordinator; on an end device it did
   // nothing. Enable "Permit join" in ZHA/Zigbee2MQTT when pairing instead.
 
-  if (!Zigbee.begin(&zigbeeConfig, false)) {
+  // forceRejoin = true erases the saved network so the device joins from scratch
+  // (needs "Permit join" enabled in Zigbee2MQTT/ZHA).
+  if (!Zigbee.begin(&zigbeeConfig, forceRejoin)) {
     // POWER: previously ESP.restart() -- with the coordinator offline that
     // loops forever with the radio on (~10 s per try, never sleeping).
     Log.warning("Zigbee failed to start! Backing off..." CR);
@@ -488,6 +517,12 @@ void setup() {
     which |= PEND_BATT;
   }
 
+  // Stay awake after a reset or power-up (not a timer wake) so Zigbee2MQTT can interview us.
+  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) {
+    Log.info("First Boot Awake Detected." CR);
+    delay(FIRST_BOOT_AWAKE_MS);
+    Log.info("First Boot Awake...sleeping" CR);
+  }
   uint8_t confirmed = reportAndWait(which);
   Log.info("Reports requested 0x%x, confirmed 0x%x" CR, which, confirmed);
 
