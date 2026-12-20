@@ -80,6 +80,9 @@
 //#       2026-11-08   External antenna option (XIAO ESP32-C6 RF switch, GPIO14);
 //#                    forced rejoin now erases Zigbee NVS via Zigbee.begin()
 //#       2026-11-10   Updated link connection to resolve rejoin issues.
+//#       2026-12-15   Reports sent directly to the coordinator (no binding needed);
+//#                    interview window also after any first join; 30 s pairing
+//#                    timeout; log IEEE/nwk address on connect
 //#
 //#
 //#############################################################################################
@@ -91,6 +94,7 @@
 
 #include <math.h>
 #include "Zigbee.h"
+#include "zcl/esp_zigbee_zcl_power_config.h"  // battery attribute IDs (not pulled in by Zigbee.h)
 #include "Wire.h"
 #include "SHT31.h"
 #include "ArduinoLog.h"
@@ -121,7 +125,19 @@
 #define ZIGBEE_SCAN_DURATION 3
 
 #define ZIGBEE_BEGIN_TIMEOUT_MS 10000
-#define ZIGBEE_JOIN_TIMEOUT_MS 10000
+#define ZIGBEE_JOIN_TIMEOUT_MS 10000  // rejoin of a device that already has a network
+// A factory-new device scans every channel, associates, and waits for the network
+// key; that can take longer than a rejoin. Only used when actually pairing.
+#define ZIGBEE_PAIR_TIMEOUT_MS 30000
+
+// Reports go straight to the coordinator (always short address 0x0000;
+// Zigbee2MQTT and ZHA receive on endpoint 1) instead of through the binding
+// table. The library's report*() functions only send to bound destinations, and
+// that binding exists only if Zigbee2MQTT's "configure" step reached the device
+// while it was awake. Without it, every report silently goes nowhere.
+#define COORDINATOR_SHORT_ADDR 0x0000
+#define COORDINATOR_ENDPOINT 1
+
 // POWER: confirmations normally arrive within ~150 ms. Don't wait REPORT_TIMEOUT_MS s x 3 tries.
 #define REPORT_TIMEOUT_MS 2000
 #define REPORT_RETRIES 1  // one resend of anything unconfirmed
@@ -265,7 +281,8 @@ bool readSHT31Medium() {
 //    Zigbee report-confirmation callback (runs in the Zigbee task)
 //*********************************************************************
 void onGlobalResponse(zb_cmd_type_t command, esp_zb_zcl_status_t status, uint8_t endpoint, uint16_t cluster) {
-  Log.trace("Zigbee response cmd: %d, status: %s, ep: %u, cluster: 0x%04x" CR,
+  // ArduinoLog has no "%04x"; "%X" prints 0x-prefixed, zero-padded hex.
+  Log.trace("Zigbee response cmd: %d, status: %s, ep: %d, cluster: %X" CR,
             command, esp_zb_zcl_status_to_name(status), endpoint, cluster);
   if ((command != ZB_CMD_REPORT_ATTRIBUTE) || (endpoint != TEMP_SENSOR_ENDPOINT_NUMBER)) return;
 
@@ -299,6 +316,34 @@ void go_to_sleep(uint32_t seconds) {
 
 
 //*********************************************************************
+//    Send one attribute report directly to the coordinator (no binding
+//    needed). The attribute value is whatever set*() last stored.
+//*********************************************************************
+bool reportToCoordinator(uint16_t clusterId, uint16_t attrId) {
+  esp_zb_zcl_report_attr_cmd_t cmd;
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.zcl_basic_cmd.dst_addr_u.addr_short = COORDINATOR_SHORT_ADDR;
+  cmd.zcl_basic_cmd.dst_endpoint = COORDINATOR_ENDPOINT;
+  cmd.zcl_basic_cmd.src_endpoint = TEMP_SENSOR_ENDPOINT_NUMBER;
+  cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+  cmd.clusterID = clusterId;
+  cmd.attributeID = attrId;
+  cmd.direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI;
+  cmd.dis_default_resp = 0;  // ask for a Default Response -> onGlobalResponse()
+  cmd.manuf_code = ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC;
+
+  esp_zb_lock_acquire(portMAX_DELAY);
+  esp_err_t err = esp_zb_zcl_report_attr_cmd_req(&cmd);
+  esp_zb_lock_release();
+  if (err != ESP_OK) {
+    Log.error("Report of cluster %X failed to queue: %s" CR, clusterId, esp_err_to_name(err));
+    return false;
+  }
+  return true;
+}
+
+
+//*********************************************************************
 //    Send the requested reports and wait for per-attribute confirmation.
 //    Returns the bitmask of attributes that were confirmed.
 //*********************************************************************
@@ -311,9 +356,12 @@ uint8_t reportAndWait(uint8_t which) {
     if (toSend == 0) break;
     if (attempt > 0) Log.warning("Resending unconfirmed reports: 0x%x" CR, toSend);
 
-    if (toSend & PEND_TEMP) zbTempSensor.reportTemperature();
-    if (toSend & PEND_HUMID) zbTempSensor.reportHumidity();
-    if (toSend & PEND_BATT) zbTempSensor.reportBatteryPercentage();
+    if (toSend & PEND_TEMP)
+      reportToCoordinator(ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT, ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID);
+    if (toSend & PEND_HUMID)
+      reportToCoordinator(ESP_ZB_ZCL_CLUSTER_ID_REL_HUMIDITY_MEASUREMENT, ESP_ZB_ZCL_ATTR_REL_HUMIDITY_MEASUREMENT_VALUE_ID);
+    if (toSend & PEND_BATT)
+      reportToCoordinator(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID);
 
     // POWER: poll every 10 ms (was 50 ms) so we sleep right after the last confirmation.
     unsigned long start = millis();
@@ -335,7 +383,8 @@ void setup() {
   delay(1000);  // give the serial port time to start before logging
 #endif
   Log.begin(LOG_LEVEL, &Serial);
-  Log.info("Booting..." CR);
+  const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  Log.info("Booting... (wake cause %d)" CR, (int)wakeCause);
 
   //-------------------------------------------------------------------
   // Maintenance halt / forced rejoin
@@ -374,7 +423,7 @@ void setup() {
   // POWER: the SHT31 stays powered through deep sleep and reloads its
   // calibration before every measurement, so only soft-reset it after a
   // power-up or reset -- not on every timer wake.
-  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) {
+  if (wakeCause != ESP_SLEEP_WAKEUP_TIMER) {
     sht.begin();  // soft reset (library waits 1 ms)
     delay(1);     // datasheet allows up to 1.5 ms before commands are accepted
   }
@@ -487,9 +536,20 @@ void setup() {
     go_to_sleep(sleepSeconds());
   }
 
-  Log.info("Connecting to Zigbee network..." CR);
+  // begin() returns as soon as a factory-new device STARTS network steering,
+  // while a device that already has a network rejoins inside begin(). So
+  // "still factory new" here means this wake is a first join (fresh flash with
+  // erase, forced rejoin, or Zigbee2MQTT removed it). Such a join can happen on a
+  // TIMER wake (e.g. the first try timed out, or Permit join was off), and it
+  // still needs the interview window below.
+  esp_zb_lock_acquire(portMAX_DELAY);
+  const bool freshJoin = esp_zb_bdb_is_factory_new();
+  esp_zb_lock_release();
+  const uint32_t joinTimeout = freshJoin ? ZIGBEE_PAIR_TIMEOUT_MS : ZIGBEE_JOIN_TIMEOUT_MS;
+
+  Log.info("Connecting to Zigbee network (%s)..." CR, freshJoin ? "pairing" : "rejoin");
   unsigned long joinStart = millis();
-  while (!Zigbee.connected() && (millis() - joinStart) < ZIGBEE_JOIN_TIMEOUT_MS) {
+  while (!Zigbee.connected() && (millis() - joinStart) < joinTimeout) {
     delay(10);
   }
   if (!Zigbee.connected()) {
@@ -497,7 +557,21 @@ void setup() {
     satInc(rtcFailCount);
     go_to_sleep(sleepSeconds());
   }
-  Log.info("Connected to Zigbee network" CR);
+
+  // DEBUG: identify THIS board, to match it with the Zigbee2MQTT device page
+  // (IEEE Address and Network address).
+  esp_zb_ieee_addr_t ieee;
+  esp_zb_lock_acquire(portMAX_DELAY);
+  esp_zb_get_long_address(ieee);
+  const uint16_t shortAddr = esp_zb_get_short_address();
+  const uint8_t channel = esp_zb_get_current_channel();
+  esp_zb_lock_release();
+  char ieeeStr[19];
+  snprintf(ieeeStr, sizeof(ieeeStr), "0x%02x%02x%02x%02x%02x%02x%02x%02x",
+           ieee[7], ieee[6], ieee[5], ieee[4], ieee[3], ieee[2], ieee[1], ieee[0]);
+  Log.info("Connected to Zigbee network: IEEE %s  nwk %X  channel %d  %s  (%u ms)" CR,
+           ieeeStr, shortAddr, channel, freshJoin ? "NEW JOIN" : "rejoin",
+           (unsigned long)(millis() - joinStart));
 
   //-------------------------------------------------------------------
   // Report only what is due, then update the RTC state
@@ -517,8 +591,11 @@ void setup() {
     which |= PEND_BATT;
   }
 
-  // Stay awake after a reset or power-up (not a timer wake) so Zigbee2MQTT can interview us.
-  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) {
+  // Stay awake after a reset/power-up, or after ANY first join, so Zigbee2MQTT
+  // can finish the interview before the first report arrives. A first join on
+  // a timer wake used to skip this, and the device then slept through every
+  // later interview attempt.
+  if (wakeCause != ESP_SLEEP_WAKEUP_TIMER || freshJoin) {
     Log.info("First Boot Awake Detected." CR);
     delay(FIRST_BOOT_AWAKE_MS);
     Log.info("First Boot Awake...sleeping" CR);
